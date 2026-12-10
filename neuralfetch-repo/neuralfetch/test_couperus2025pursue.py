@@ -23,7 +23,7 @@ def test_stimulus_events_label_targets_like_erp_core(tmp_path: Path) -> None:
             value=["boundary", "11", "12", "201", "55", "53", "202"],
         )
     )
-    stim = Couperus2025PursueP3(path=tmp_path)._stimulus_events(events)
+    stim = Couperus2025PursueP3(path=tmp_path)._stimulus_events(events, "1001")
     assert list(stim.start) == [1.0, 2.0, 4.0, 5.0]  # boundary and responses dropped
     assert list(stim.description) == ["Target", "NonTarget", "Target", "NonTarget"]
     assert list(stim.code) == [1, 2, 1, 2]  # Kappenman2021ErpP3's event_id
@@ -34,7 +34,17 @@ def test_stimulus_events_label_targets_like_erp_core(tmp_path: Path) -> None:
 def test_stimulus_events_reject_an_unknown_code(tmp_path: Path) -> None:
     events = pd.DataFrame(dict(start=[1.0], duration=[0.002], value=["99"]))
     with pytest.raises(ValueError, match="99"):
-        Couperus2025PursueP3(path=tmp_path)._stimulus_events(events)
+        Couperus2025PursueP3(path=tmp_path)._stimulus_events(events, "1001")
+
+
+def test_stimulus_events_drop_a_known_stray_trigger(tmp_path: Path) -> None:
+    events = pd.DataFrame(
+        dict(start=[1.674, 2.0], duration=[0.002, 0.002], value=["221", "11"])
+    )
+    study = Couperus2025PursueP3(path=tmp_path)
+    assert list(study._stimulus_events(events, "1109").stimulus) == [11]
+    with pytest.raises(ValueError, match="221"):  # stray only for sub-1109
+        study._stimulus_events(events, "1001")
 
 
 def test_load_raw_types_eog_and_places_eeg(

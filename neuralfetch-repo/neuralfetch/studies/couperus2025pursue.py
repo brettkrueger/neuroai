@@ -12,6 +12,7 @@ import pandas as pd
 from neuralfetch import download
 from neuralfetch.bids import BidsEeg
 from neuralfetch.utils.montage import set_template_montage
+from neuralset.events import study
 
 
 class Couperus2025PursueP3(download.OpenneuroMixin, BidsEeg):
@@ -41,6 +42,8 @@ class Couperus2025PursueP3(download.OpenneuroMixin, BidsEeg):
           ``event_id`` of :class:`Kappenman2021ErpP3`, so the ``p3`` task config
           applies unchanged; the presented code is kept as ``stimulus``.
         - Responses (201/202) and EEGLAB ``boundary`` markers are dropped.
+        - sub-1086 and sub-1109 each have one stray trigger (``1`` and ``221``)
+          seconds before their first letter; both are dropped via ``_STRAY``.
     """
 
     bibtex: tp.ClassVar[str] = """
@@ -72,8 +75,21 @@ class Couperus2025PursueP3(download.OpenneuroMixin, BidsEeg):
     dataset_name: tp.ClassVar[str] = "ds007056"
     dataset_tag: tp.ClassVar[str | None] = "1.1.1"
 
+    _info: tp.ClassVar[study.StudyInfo] = study.StudyInfo(
+        num_timelines=286,
+        num_subjects=286,
+        num_events_in_query=211,
+        event_types_in_query={"Eeg", "Stimulus"},
+        data_shape=(29, 200200),
+        frequency=500.0,
+    )
+
     _EOG: tp.ClassVar[tuple[str, ...]] = ("HEOG R", "HEOG L", "VEOG L")
     _CODE: tp.ClassVar[dict[str, int]] = {"Target": 1, "NonTarget": 2}
+    # (subject, code) of single stray triggers before the task; see Notes
+    _STRAY: tp.ClassVar[frozenset[tuple[str, str]]] = frozenset(
+        {("1086", "1"), ("1109", "221")}
+    )
 
     def _load_raw(self, timeline: dict[str, tp.Any]) -> mne.io.BaseRaw:
         fpath = self._get_bids_path(timeline).fpath
@@ -85,11 +101,13 @@ class Couperus2025PursueP3(download.OpenneuroMixin, BidsEeg):
         set_template_montage(raw)
         return raw
 
-    def _stimulus_events(self, events: pd.DataFrame) -> pd.DataFrame:
+    def _stimulus_events(self, events: pd.DataFrame, subject: str) -> pd.DataFrame:
         """Letter presentations of a BIDS ``events.tsv``, labelled target or not."""
         value = events["value"].astype(str)
         stim = events[value.str.fullmatch(r"[1-5][1-5]")].copy()
-        unknown = value[~value.str.fullmatch(r"[1-5][1-5]|20[12]|boundary")]
+        known = value.str.fullmatch(r"[1-5][1-5]|20[12]|boundary")
+        stray = value.map(lambda code: (subject, code) in self._STRAY)
+        unknown = value[~(known | stray)]
         if not unknown.empty:
             raise ValueError(f"Unknown event codes: {sorted(set(unknown))}")
         stimulus = stim["value"].astype(int)
@@ -116,5 +134,6 @@ class Couperus2025PursueP3(download.OpenneuroMixin, BidsEeg):
         events_tsv = self._find_events_tsv(fpath)
         if events_tsv is None:
             raise FileNotFoundError(f"No events.tsv for {fpath}.")
-        stim = self._stimulus_events(self._parse_bids_events(events_tsv))
+        events = self._parse_bids_events(events_tsv)
+        stim = self._stimulus_events(events, timeline["subject"])
         return pd.concat([device_row, stim], ignore_index=True)
