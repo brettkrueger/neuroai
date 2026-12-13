@@ -18,13 +18,13 @@ LABELS = ["Fz", "Cz", "TRIG3", "STATUS"]
 SFREQ = 4  # samples per one-second record
 
 
-def write_bdf(
-    path: Path, data: np.ndarray, header_size: int, extra_samples: int = 0
-) -> None:
+def write_bdf(path: Path, data: np.ndarray, overlap: int = 0) -> None:
     """A BDF file of ``data`` (signals x samples, in digital units) whose header
-    declares ``header_size`` bytes, followed by ``extra_samples`` cut-off samples."""
+    declares ``overlap`` bytes fewer than it holds, as in ds003343: the records start
+    at the declared size and the end of the header overwrites their first bytes."""
     n_signals, n_samples = data.shape
     n_records = n_samples // SFREQ
+    header_size = 256 * (n_signals + 1) - overlap
 
     def fields(values: list[str], width: int) -> bytes:
         return "".join(v.ljust(width) for v in values).encode()
@@ -42,18 +42,36 @@ def write_bdf(
     records = data.reshape(n_signals, n_records, SFREQ).transpose(1, 0, 2)
     samples = records.reshape(-1).astype("<i4")
     body = samples.view(np.uint8).reshape(-1, 4)[:, :3].tobytes()
-    path.write_bytes(header + body + b"\x00" * 3 * extra_samples)
+    content = bytearray(header_size + len(body))
+    content[header_size:] = body
+    content[: len(header)] = header
+    path.write_bytes(bytes(content))
 
 
-def test_read_bdf_ignores_the_declared_header_size(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "overlap, n_overwritten",
+    [(0, 0), (6, 2), (4, 2)],  # 4 bytes: records start mid-sample
+)
+def test_read_bdf_reads_records_from_the_declared_header_size(
+    tmp_path: Path, overlap: int, n_overwritten: int
+) -> None:
     data = np.arange(4 * 8).reshape(4, 8) - 16
     data[1, 0] = -1  # sign of the 24-bit samples
     fpath = tmp_path / "recording.bdf"
-    write_bdf(fpath, data, header_size=4608, extra_samples=3)
+    write_bdf(fpath, data, overlap=overlap)
     labels, samples, sfreq = _read_bdf(fpath)
     assert labels == LABELS
     assert sfreq == SFREQ
-    np.testing.assert_array_equal(samples, data)  # gain 1, partial record dropped
+    expected = data.astype(float)
+    expected[0, :n_overwritten] = data[0, n_overwritten]  # gain 1
+    np.testing.assert_array_equal(samples, expected)
+
+
+def test_read_bdf_rejects_a_header_over_a_whole_first_record(tmp_path: Path) -> None:
+    fpath = tmp_path / "recording.bdf"
+    write_bdf(fpath, np.zeros((4, 8)), overlap=3 * SFREQ)
+    with pytest.raises(ValueError, match="overwrites"):
+        _read_bdf(fpath)
 
 
 def test_stimulus_events_label_vibration_starts(tmp_path: Path) -> None:
@@ -67,20 +85,13 @@ def test_stimulus_events_label_vibration_starts(tmp_path: Path) -> None:
     assert set(stim.type) == {"Stimulus"}
 
 
-def test_stimulus_events_read_scaled_triggers(tmp_path: Path) -> None:
-    trigger = np.zeros(1000)
-    trigger[[100, 200]] = [82 * 65536, 62 * 65536]
-    stim = Schneider2021Disentangling(path=tmp_path)._stimulus_events(trigger, 500.0)
-    assert list(stim.description) == ["Illusion", "Sham"]
-
-
 def test_load_raw_keeps_eeg_in_volts_with_positions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fpath = tmp_path / "recording.bdf"
     data = np.zeros((4, 8))
     data[:2] = 100  # microvolts
-    write_bdf(fpath, data, header_size=4608)
+    write_bdf(fpath, data)
     study = Schneider2021Disentangling(path=tmp_path)
     monkeypatch.setattr(
         type(study),

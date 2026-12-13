@@ -19,14 +19,17 @@ from neuralset.events import study
 
 def _read_bdf(fpath: Path) -> tuple[list[str], np.ndarray, float]:
     """Channel labels, samples in the header's physical units and sampling frequency of
-    a BDF file whose header size field may be wrong.
+    a BDF file whose header may overlap its first data record.
 
-    The header size is taken from the number of signals, as the format fixes it, and
-    the incomplete record at the end of the file is dropped.
+    The records start at the header size the file declares. When that is smaller than
+    the header, whose size the number of signals fixes, the end of the header has
+    overwritten the first samples of the first signal; they take the value of its first
+    intact sample.
     """
     raw = fpath.read_bytes()
     n_signals = int(raw[252:256])
-    header_size = 256 * (n_signals + 1)
+    data_start = int(raw[184:192])
+    overlap = 256 * (n_signals + 1) - data_start
 
     def field(offset: int, width: int) -> list[str]:
         return [
@@ -47,14 +50,21 @@ def _read_bdf(fpath: Path) -> tuple[list[str], np.ndarray, float]:
         raise ValueError(f"{fpath} has signals with different sampling rates.")
     (per_record,) = n_samples
     record_size = 3 * per_record * n_signals
-    n_records = (len(raw) - header_size) // record_size
+    n_records = (len(raw) - data_start) // record_size
     bytes24 = np.frombuffer(
-        raw, dtype=np.uint8, count=n_records * record_size, offset=header_size
+        raw, dtype=np.uint8, count=n_records * record_size, offset=data_start
     ).reshape(-1, 3)
     digital = bytes24[:, 0] | (bytes24[:, 1].astype(np.int32) << 8)
     digital |= bytes24[:, 2].astype(np.int32) << 16
     digital = np.where(digital >= 1 << 23, digital - (1 << 24), digital)
     digital = digital.reshape(n_records, n_signals, per_record)
+    if overlap > 0:
+        n_overwritten = -(-overlap // 3)
+        if n_overwritten >= per_record:
+            raise ValueError(
+                f"{fpath} has a header that overwrites a whole record of {labels[0]}."
+            )
+        digital[0, 0, :n_overwritten] = digital[0, 0, n_overwritten]
     digital = digital.transpose(1, 0, 2).reshape(n_signals, -1).astype(float)
     gain = (p_max - p_min) / (d_max - d_min)
     data = (digital - d_min[:, None]) * gain[:, None] + p_min[:, None]
@@ -77,18 +87,17 @@ class Schneider2021Disentangling(download.OpenneuroMixin, BidsEeg):
         - Each vibration ramps up for 1 s, holds for 1 s and ramps down for 1 s
 
     Notes:
-        - The ``.bdf`` headers declare a size smaller than the 20 signals they list
-          need, so MNE cannot read them; ``_read_bdf`` reads the files itself. The
-          last data record of each file is incomplete and dropped.
-        - ``events.tsv`` onsets are sample indices (2 ms per sample) and do not
-          line up with the recordings: they lie 243 or -257 samples (sub-13 to
-          sub-25) and 157 or -343 samples (sub-27 to sub-34) from the hardware
-          trigger pulses of the same recordings, an offset that follows each file's
-          declared header size. The events are therefore read from the trigger
-          channel ``TRIG3``, where each vibration start is a single-sample pulse of
-          62 (sham) or 82 (illusion); the peak pulses (70, 90) are dropped. Stimulus
-          events carry ``code`` 1 (illusion) or 2 (sham) and last 3 s.
-        - The ``TRIG3`` pulses of sub-27 to sub-34 are stored 65536 times larger.
+        - The ``.bdf`` headers declare 4608 (sub-13 to sub-25) or 4352 (sub-27 to
+          sub-34) bytes, while the 20 signals they list need 5376. The data records
+          start at the declared size, and the file size matches the declared size
+          plus the declared record count, so the end of the header overwrites the
+          first 256 or 342 samples of ``Fz`` in the first second. MNE cannot read
+          the files; ``_read_bdf`` reads them itself and fills those samples.
+        - Stimulus events are read from the trigger channel ``TRIG3``, where each
+          vibration start is a single-sample pulse of 62 (sham) or 82 (illusion);
+          the peak pulses (70, 90) are dropped. These pulses match the
+          ``events.tsv`` onsets, which are 1-based sample indices. Stimulus events
+          carry ``code`` 1 (illusion) or 2 (sham) and last 3 s.
         - The recording keeps only the 16 EEG channels, with MNE's 10-05 template
           positions.
     """
@@ -120,7 +129,7 @@ class Schneider2021Disentangling(download.OpenneuroMixin, BidsEeg):
         num_subjects=20,
         num_events_in_query=73,
         event_types_in_query={"Eeg", "Stimulus"},
-        data_shape=(16, 198000),
+        data_shape=(16, 198500),
         frequency=500.0,
     )
 
@@ -142,9 +151,7 @@ class Schneider2021Disentangling(download.OpenneuroMixin, BidsEeg):
 
     def _stimulus_events(self, trigger: np.ndarray, sfreq: float) -> pd.DataFrame:
         """Vibration starts of a trigger channel, labelled illusion or sham."""
-        if np.abs(trigger).max() >= 1 << 16:
-            trigger = trigger / (1 << 16)
-        start = np.flatnonzero(np.diff(trigger, prepend=0) != 0)
+        start =np.flatnonzero(np.diff(trigger, prepend=0) != 0)
         start = start[np.isin(trigger[start], list(self._DESCRIPTION))]
         description = [self._DESCRIPTION[int(code)] for code in trigger[start]]
         return pd.DataFrame(
